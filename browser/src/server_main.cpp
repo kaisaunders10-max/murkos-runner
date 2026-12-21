@@ -83,7 +83,7 @@ int main(int argc, char** argv) {
                     si.players     = 0;
                     servers[si.id] = Record{si, steady_clock::now()};
 
-                    json ack{{"type", "register_ack"}, {"server_id", si.id}};
+                    json ack{{"type", "register_ack"}, {"server_id", si.id}, {"port", si.port}};
                     sock.send_to(ack.dump(), from);
                     std::cout << "[mk-master] + " << si.name << " (" << si.id
                               << ") @ " << si.ip << ":" << si.port << "\n";

@@ -6,8 +6,8 @@
 // hook, read, or inject into any other process; ImGui's own InputText handles
 // all keyboard input, so there is no OS/input hooking anywhere.
 //
-// Connect launches an external game client (configurable path) at the selected
-// server's address via ShellExecuteW — see mk_launch.hpp.
+// Connect opens VI:MP (GTA VI multiplayer) on the selected server, and Create
+// Server runs a VI:MP server on this PC — see vimp.hpp.
 // Create Server is a modal popup — see mk_create_server_modal.{h,cpp}.
 // ---------------------------------------------------------------------------
 
@@ -21,7 +21,7 @@
 #include <d3d11.h>
 #include <tchar.h>
 
-#include "mk_launch.hpp"                 // mk::LaunchGame / mk::ExeDir
+#include "vimp.hpp"                      // mk::OpenInVimp / mk::VimpHost
 #include "mk_create_server_modal.h"      // ShowCreateServerModal / MK_ConsumeCreatedServer
 
 #include <cstdio>
@@ -42,13 +42,13 @@ void CleanupRenderTarget();
 LRESULT WINAPI WndProc(HWND, UINT, WPARAM, LPARAM);
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
-// ---- browser's own settings (master address + launcher path) --------------
+// ---- browser's own settings (master address + VI:MP folder) --------------
 // NOTE: this persists to mk_browser_config.json. The Create Server modal keeps
 // its own settings separately in %APPDATA%/murkos_runner/config.json.
 struct ConfigStore {
     char master_ip[64]  = "127.0.0.1";
     int  master_port    = 30100;
-    char game_path[256] = "GTA6.exe";   // blank/relative = next to mk_browser.exe; or an absolute .exe path
+    char vimp_path[256] = "";            // where VI:MP is; empty = find it (see vimp.hpp)
 
     static const char* path() { return "mk_browser_config.json"; }
 
@@ -64,14 +64,14 @@ struct ConfigStore {
             f >> j;
             copy_str(master_ip, sizeof master_ip, j.value("master_ip", std::string(master_ip)));
             master_port = j.value("master_port", master_port);
-            copy_str(game_path, sizeof game_path, j.value("game_path", std::string(game_path)));
+            copy_str(vimp_path, sizeof vimp_path, j.value("vimp_path", std::string(vimp_path)));
         } catch (...) {}
     }
 
     bool save() {
         mk::json j{
             {"master_ip", master_ip}, {"master_port", master_port},
-            {"game_path", game_path},
+            {"vimp_path", vimp_path},
         };
         std::ofstream f(path(), std::ios::trunc);
         if (!f) return false;
@@ -112,7 +112,11 @@ int main(int, char**) {
     net.start(cfg.master_ip, static_cast<std::uint16_t>(cfg.master_port));
 
     std::string selected_id;
-    std::string launch_status;
+    std::string action_status;
+    mk::VimpHost host;                   // the VI:MP server started with Create Server
+    bool         hosting = false;
+    std::filesystem::path vimp_dir;      // where VI:MP is on this PC, empty when it is not
+    double       next_vimp_look = 0.0;
     bool        show_create = false;     // drives the Create Server modal
 
     bool done = false;
@@ -175,54 +179,91 @@ int main(int, char**) {
             ImGui::EndTable();
         }
 
-        // ---- Connect: launch the game at the selected server --------------
+        // ---- Connect: open VI:MP on the selected server -------------------
         ImGui::BeginDisabled(selected_id.empty());
         if (ImGui::Button("Connect")) {
             net.request_connect(selected_id);          // unchanged: still notifies the master
 
+            action_status = "Connect failed: that server is no longer in the list.";
             for (const auto& s : net.servers()) {
                 if (s.id != selected_id) continue;
-
-                namespace fs = std::filesystem;
-                fs::path gp = (cfg.game_path[0] ? fs::path(cfg.game_path)
-                                                : fs::path(L"GTA6.exe"));
-                if (gp.is_relative())                  // resolve next to mk_browser.exe
-                    gp = fs::path(mk::ExeDir()) / gp;
-
                 std::string err;
-                if (mk::LaunchGame(gp.wstring(), s.ip, s.port, err))
-                    launch_status = "Launching " + gp.filename().string() +
-                                    "  -connect " + s.ip + ":" + std::to_string(s.port);
+                if (mk::OpenInVimp(vimp_dir, s.ip, s.port, err))
+                    action_status = "Opening VI:MP on " + s.name + " (" + s.ip + ":" + std::to_string(s.port) +
+                                    "). Press Connect in its window to start the game.";
                 else
-                    launch_status = "Connect failed: " + err;
+                    action_status = "Connect failed: " + err;
                 break;
             }
         }
         ImGui::EndDisabled();
         ImGui::SameLine();
         ImGui::Text("Join target: %s", net.last_connect_target().c_str());
-        if (!launch_status.empty()) ImGui::TextUnformatted(launch_status.c_str());
+        if (!action_status.empty()) ImGui::TextWrapped("%s", action_status.c_str());
 
-        // ---- Launcher settings (game / launcher executable) ---------------
-        ImGui::SeparatorText("Launcher");
-        ImGui::InputText("Game path", cfg.game_path, sizeof(cfg.game_path));
+        // ---- the VI:MP server this program runs ---------------------------
+        if (hosting && !host.running()) {              // its window was closed, or it stopped by itself
+            net.request_forget(host.settings().port);
+            action_status = "Your server \"" + host.settings().name + "\" has stopped.";
+            hosting = false;
+        }
+        if (hosting) {
+            const auto& h = host.settings();
+            ImGui::SeparatorText("Your server");
+            ImGui::Text("%s is running on port %d (%s)", h.name.c_str(), h.port,
+                        h.open_to_network ? "open to other people" : "this PC only");
+            ImGui::SameLine();
+            if (ImGui::Button("Stop server")) {
+                net.request_forget(h.port);
+                action_status = "Your server \"" + h.name + "\" has stopped.";
+                host.stop();
+                hosting = false;
+            }
+        }
+
+        // ---- VI:MP on this PC ---------------------------------------------
+        if (ImGui::GetTime() >= next_vimp_look) {      // it may be installed while this window is open
+            vimp_dir = mk::FindVimpDir(cfg.vimp_path);
+            next_vimp_look = ImGui::GetTime() + 2.0;
+        }
+        ImGui::SeparatorText("VI:MP (GTA VI multiplayer)");
+        if (vimp_dir.empty())
+            ImGui::TextColored(ImVec4(0.9f, 0.6f, 0.3f, 1.f),
+                               "Not installed. In Americas Launcher open Mods and install VI:MP for your runner.");
+        else
+            ImGui::TextColored(ImVec4(0.4f, 0.9f, 0.4f, 1.f), "Found in %s",
+                               mk::detail::Narrow(vimp_dir.wstring()).c_str());
+        ImGui::InputText("VI:MP folder", cfg.vimp_path, sizeof(cfg.vimp_path));
         ImGui::SameLine();
-        if (ImGui::Button("Save path")) cfg.save();
-        ImGui::TextDisabled("Point at GTA6.exe or your launcher .exe. "
-                            "A bare name resolves next to mk_browser.exe.");
+        if (ImGui::Button("Save path")) { cfg.save(); next_vimp_look = 0.0; }
+        ImGui::TextDisabled("Leave empty to find it automatically.");
 
         // ---- Create Server (modal popup) ----------------------------------
         ShowCreateServerModal(&show_create);           // must be called every frame
 
         MK_ServerConfig created;
         if (MK_ConsumeCreatedServer(created)) {         // true the frame after Start
-            mk::ServerInfo s;
-            s.name        = created.name;
-            s.map         = created.map;
-            s.port        = created.port;
-            s.max_players = created.maxPlayers;
-            net.request_register(s);                    // advertise it in the directory
-            net.request_refresh();                      // pull the updated list
+            mk::VimpServerSettings v;
+            v.name            = created.name;
+            v.port            = created.port;
+            v.max_players     = created.maxPlayers;
+            v.password        = created.password;
+            v.open_to_network = created.openToNetwork;
+            std::string err;
+            if (host.start(vimp_dir, v, err)) {         // only a server that runs goes in the list
+                hosting = true;
+                action_status = "Your server \"" + created.name + "\" is running. Its settings and resources are in " +
+                                mk::detail::Narrow(mk::VimpHost::Folder().wstring());
+                mk::ServerInfo s;
+                s.name        = created.name;
+                s.map         = created.map;
+                s.port        = created.port;
+                s.max_players = created.maxPlayers;
+                net.request_register(s);                // advertise it in the directory
+                net.request_refresh();                  // pull the updated list
+            } else {
+                action_status = "Create Server failed: " + err;
+            }
         }
 
         ImGui::End();

@@ -52,12 +52,14 @@ public:
     void request_refresh() { push({CmdType::List, {}, ""}); }
     void request_register(const ServerInfo& s) { push({CmdType::Register, s, ""}); }
     void request_connect(const std::string& id) { push({CmdType::Connect, {}, id}); }
+    // Stop keeping the server on this port alive: mk_master takes it off the list within 30 s.
+    void request_forget(std::uint16_t port) { ServerInfo s; s.port = port; push({CmdType::Forget, s, ""}); }
 
 private:
-    enum class CmdType { List, Register, Connect };
+    enum class CmdType { List, Register, Connect, Forget };
     struct Command {
         CmdType type;
-        ServerInfo server;      // for Register
+        ServerInfo server;      // for Register, Forget (its port)
         std::string server_id;  // for Connect
     };
 
@@ -94,9 +96,9 @@ private:
                     if (my_servers_.empty())
                         send(json{{"type", "heartbeat"}, {"session", session_}});
                     // mk_master drops a server after 30 s without a heartbeat that names it.
-                    for (const auto& id : my_servers_)
+                    for (const auto& s : my_servers_)
                         send(json{{"type", "heartbeat"}, {"session", session_},
-                                  {"server_id", id}});
+                                  {"server_id", s.id}});
                 }
                 if (session_ready_ && now - last_list >= seconds(3)) {
                     last_list = now;
@@ -133,6 +135,9 @@ private:
                 send(json{{"type", "connect"}, {"session", session_},
                           {"server_id", c.server_id}});
                 break;
+            case CmdType::Forget:   // port 0: an older mk_master, which does not say which server it was
+                std::erase_if(my_servers_, [&](const ServerInfo& s) { return s.port == c.server.port || s.port == 0; });
+                break;
             }
         }
     }
@@ -157,9 +162,11 @@ private:
             servers_ = std::move(next);
         }
         else if (type == "register_ack") {
-            const std::string id = msg.value("server_id", "");
-            if (!id.empty()) my_servers_.push_back(id);
-            set_status("server created: " + id);
+            ServerInfo s;
+            s.id   = msg.value("server_id", "");
+            s.port = static_cast<std::uint16_t>(msg.value("port", 0));
+            if (!s.id.empty()) my_servers_.push_back(s);
+            set_status("server created: " + s.id);
         }
         else if (type == "connect_resp") {
             std::lock_guard<std::mutex> lk(mtx_);
@@ -177,7 +184,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> session_ready_{false};
     std::string session_;                 // net thread only
-    std::vector<std::string> my_servers_; // ids this browser created; net thread only
+    std::vector<ServerInfo> my_servers_;  // id and port of what this browser created; net thread only
 
     std::mutex mtx_;
     std::vector<ServerInfo> servers_;
