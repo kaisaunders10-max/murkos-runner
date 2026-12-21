@@ -1,0 +1,11 @@
+{
+  "name": "mk-server-browser",
+  "version": "0.1.0",
+  "dependencies": [
+    "nlohmann-json",
+    {
+      "name": "imgui",
+      "features": ["dx11-binding", "win32-binding"]
+    }
+  ]
+}

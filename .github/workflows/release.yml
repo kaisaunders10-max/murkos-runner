@@ -1,0 +1,58 @@
+# Builds the server browser on Windows and publishes it as a release.
+# Americas Launcher (Settings > Custom Runners > Install Release) downloads the zip
+# and starts the exe named after this repository: murkos-runner.exe.
+#
+# New version:  git tag v0.1.1  then  git push origin v0.1.1
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build
+        run: |
+          cmake -S browser -B out -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" "-DVCPKG_TARGET_TRIPLET=x64-windows-static"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build out --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item out/Release/mk_browser.exe dist/murkos-runner.exe
+          Copy-Item out/Release/mk_master.exe dist/mk_master.exe
+          Compress-Archive dist/* murkos-runner-win-x64.zip
+
+      - name: Start it the way Americas Launcher does
+        run: |
+          $p = Start-Process "$PWD/dist/murkos-runner.exe" -ArgumentList 'run "C:\Game\game.exe" --execute' -WorkingDirectory "$PWD/dist" -PassThru
+          Start-Sleep -Seconds 8
+          $p.Refresh()
+          if ($p.HasExited) { throw "murkos-runner.exe closed by itself (exit code $($p.ExitCode))" }
+          Write-Host "Still running. Window title: '$($p.MainWindowTitle)'"
+          if ($p.MainWindowTitle -ne 'MK Server Browser') { throw 'The browser window did not open.' }
+          Stop-Process -Id $p.Id -Force
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: murkos-runner-win-x64
+          path: murkos-runner-win-x64.zip
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME murkos-runner-win-x64.zip --verify-tag --title "Murkos Runner $env:GITHUB_REF_NAME" --notes "Server browser for Windows x64. Includes murkos-runner.exe (the browser) and mk_master.exe (the server directory it connects to)."
