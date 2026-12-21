@@ -91,7 +91,12 @@ private:
                 auto now = steady_clock::now();
                 if (session_ready_ && now - last_hb >= seconds(5)) {
                     last_hb = now;
-                    send(json{{"type", "heartbeat"}, {"session", session_}});
+                    if (my_servers_.empty())
+                        send(json{{"type", "heartbeat"}, {"session", session_}});
+                    // mk_master drops a server after 30 s without a heartbeat that names it.
+                    for (const auto& id : my_servers_)
+                        send(json{{"type", "heartbeat"}, {"session", session_},
+                                  {"server_id", id}});
                 }
                 if (session_ready_ && now - last_list >= seconds(3)) {
                     last_list = now;
@@ -152,7 +157,9 @@ private:
             servers_ = std::move(next);
         }
         else if (type == "register_ack") {
-            set_status("server created: " + msg.value("server_id", ""));
+            const std::string id = msg.value("server_id", "");
+            if (!id.empty()) my_servers_.push_back(id);
+            set_status("server created: " + id);
         }
         else if (type == "connect_resp") {
             std::lock_guard<std::mutex> lk(mtx_);
@@ -170,6 +177,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> session_ready_{false};
     std::string session_;                 // net thread only
+    std::vector<std::string> my_servers_; // ids this browser created; net thread only
 
     std::mutex mtx_;
     std::vector<ServerInfo> servers_;
