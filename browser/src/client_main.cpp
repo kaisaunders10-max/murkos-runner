@@ -6,8 +6,8 @@
 // hook, read, or inject into any other process; ImGui's own InputText handles
 // all keyboard input, so there is no OS/input hooking anywhere.
 //
-// Connect opens VI:MP (GTA VI multiplayer) on the selected server, and Create
-// Server runs a VI:MP server on this PC — see vimp.hpp.
+// Connect opens SixM (GTA VI multiplayer) with the selected server's details to
+// paste, and Create Server runs a SixM server on this PC — see sixm.hpp.
 // Create Server is a modal popup — see mk_create_server_modal.{h,cpp}.
 // ---------------------------------------------------------------------------
 
@@ -21,13 +21,14 @@
 #include <d3d11.h>
 #include <tchar.h>
 
-#include "vimp.hpp"                      // mk::OpenInVimp / mk::VimpHost
+#include "sixm.hpp"                      // mk::OpenSixm / mk::SixmHost
 #include "mk_create_server_modal.h"      // ShowCreateServerModal / MK_ConsumeCreatedServer
 
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 
 // ---- DX11 globals ---------------------------------------------------------
 static ID3D11Device*           g_pd3dDevice = nullptr;
@@ -42,13 +43,13 @@ void CleanupRenderTarget();
 LRESULT WINAPI WndProc(HWND, UINT, WPARAM, LPARAM);
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
-// ---- browser's own settings (master address + VI:MP folder) --------------
+// ---- browser's own settings (master address + SixM server folder) --------------
 // NOTE: this persists to mk_browser_config.json. The Create Server modal keeps
 // its own settings separately in %APPDATA%/murkos_runner/config.json.
 struct ConfigStore {
     char master_ip[64]  = "127.0.0.1";
     int  master_port    = 30100;
-    char vimp_path[256] = "";            // where VI:MP is; empty = find it (see vimp.hpp)
+    char server_path[256] = "";          // the extracted SixM server; empty = C:\\SixM (see sixm.hpp)
 
     static const char* path() { return "mk_browser_config.json"; }
 
@@ -64,14 +65,14 @@ struct ConfigStore {
             f >> j;
             copy_str(master_ip, sizeof master_ip, j.value("master_ip", std::string(master_ip)));
             master_port = j.value("master_port", master_port);
-            copy_str(vimp_path, sizeof vimp_path, j.value("vimp_path", std::string(vimp_path)));
+            copy_str(server_path, sizeof server_path, j.value("server_path", std::string(server_path)));
         } catch (...) {}
     }
 
     bool save() {
         mk::json j{
             {"master_ip", master_ip}, {"master_port", master_port},
-            {"vimp_path", vimp_path},
+            {"server_path", server_path},
         };
         std::ofstream f(path(), std::ios::trunc);
         if (!f) return false;
@@ -89,7 +90,7 @@ int main(int, char**) {
                        nullptr, L"mk_browser", nullptr };
     ::RegisterClassExW(&wc);
     HWND hwnd = ::CreateWindowW(wc.lpszClassName, L"MK Server Browser",
-                                WS_OVERLAPPEDWINDOW, 100, 100, 960, 620,
+                                WS_OVERLAPPEDWINDOW, 100, 100, 960, 760,
                                 nullptr, nullptr, wc.hInstance, nullptr);
 
     if (!CreateDeviceD3D(hwnd)) {
@@ -113,10 +114,13 @@ int main(int, char**) {
 
     std::string selected_id;
     std::string action_status;
-    mk::VimpHost host;                   // the VI:MP server started with Create Server
-    bool         hosting = false;
-    std::filesystem::path vimp_dir;      // where VI:MP is on this PC, empty when it is not
-    double       next_vimp_look = 0.0;
+    mk::ServerInfo join;                 // the server Connect was pressed for; no key: none
+    enum class HostState { Off, Starting, Running };
+    HostState      host_state = HostState::Off;
+    mk::SixmHost   host;                 // the SixM server started with Create Server
+    mk::ServerInfo hosted;               // how it goes in the list
+    std::filesystem::path sixm_dir, sixm_serverdir;   // empty when not on this PC
+    double next_sixm_look = 0.0, next_host_look = 0.0;
     bool        show_create = false;     // drives the Create Server modal
 
     bool done = false;
@@ -179,20 +183,26 @@ int main(int, char**) {
             ImGui::EndTable();
         }
 
-        // ---- Connect: open VI:MP on the selected server -------------------
+        // ---- Connect: open SixM, with what it asks for ready to paste -----
         ImGui::BeginDisabled(selected_id.empty());
         if (ImGui::Button("Connect")) {
             net.request_connect(selected_id);          // unchanged: still notifies the master
 
+            join = {};
             action_status = "Connect failed: that server is no longer in the list.";
             for (const auto& s : net.servers()) {
                 if (s.id != selected_id) continue;
+                in_addr parsed{};
                 std::string err;
-                if (mk::OpenInVimp(vimp_dir, s.ip, s.port, err))
-                    action_status = "Opening VI:MP on " + s.name + " (" + s.ip + ":" + std::to_string(s.port) +
-                                    "). Press Connect in its window to start the game.";
-                else
-                    action_status = "Connect failed: " + err;
+                if (s.port == 0 || inet_pton(AF_INET, s.ip.c_str(), &parsed) != 1 || !mk::IsSixmKey(s.key))
+                    action_status = "Connect failed: " + s.name + " is not a SixM server (it has no TLS key in the list).";
+                else {
+                    join = s;                          // shown below even when SixM cannot be opened
+                    ImGui::SetClipboardText(s.key.c_str());
+                    action_status = mk::OpenSixm(sixm_dir, err)
+                        ? "Opening SixM. The TLS key is copied."
+                        : "Connect failed: " + err;
+                }
                 break;
             }
         }
@@ -201,66 +211,83 @@ int main(int, char**) {
         ImGui::Text("Join target: %s", net.last_connect_target().c_str());
         if (!action_status.empty()) ImGui::TextWrapped("%s", action_status.c_str());
 
-        // ---- the VI:MP server this program runs ---------------------------
-        if (hosting && !host.running()) {              // its window was closed, or it stopped by itself
-            net.request_forget(host.settings().port);
-            action_status = "Your server \"" + host.settings().name + "\" has stopped.";
-            hosting = false;
-        }
-        if (hosting) {
-            const auto& h = host.settings();
-            ImGui::SeparatorText("Your server");
-            ImGui::Text("%s is running on port %d (%s)", h.name.c_str(), h.port,
-                        h.open_to_network ? "open to other people" : "this PC only");
-            ImGui::SameLine();
-            if (ImGui::Button("Stop server")) {
-                net.request_forget(h.port);
-                action_status = "Your server \"" + h.name + "\" has stopped.";
-                host.stop();
-                hosting = false;
+        if (!join.key.empty()) {
+            ImGui::SeparatorText(("Join " + join.name).c_str());
+            ImGui::TextWrapped("In SixM open Saved Servers > Direct connect, fill in these three and press Save and connect. "
+                               "SixM keeps the server, so you only do this once.");
+            const std::string port = std::to_string(join.port);
+            const std::pair<const char*, const std::string*> rows[] = {
+                {"Address", &join.ip}, {"Port", &port}, {"TLS key", &join.key}};
+            for (const auto& [label, value] : rows) {
+                ImGui::PushID(label);
+                if (ImGui::Button("Copy")) ImGui::SetClipboardText(value->c_str());
+                ImGui::SameLine();
+                ImGui::Text("%s: %s", label, value->c_str());
+                ImGui::PopID();
             }
         }
 
-        // ---- VI:MP on this PC ---------------------------------------------
-        if (ImGui::GetTime() >= next_vimp_look) {      // it may be installed while this window is open
-            vimp_dir = mk::FindVimpDir(cfg.vimp_path);
-            next_vimp_look = ImGui::GetTime() + 2.0;
+        // ---- the SixM server started from here ----------------------------
+        const double now = ImGui::GetTime();
+        if (host_state != HostState::Off && !host.running()) {   // stopped in its own window, or it never got going
+            net.request_forget(host.port());
+            action_status = "Your server \"" + host.name() + "\" has stopped.";
+            host_state = HostState::Off;
         }
-        ImGui::SeparatorText("VI:MP (GTA VI multiplayer)");
-        if (vimp_dir.empty())
-            ImGui::TextColored(ImVec4(0.9f, 0.6f, 0.3f, 1.f),
-                               "Not installed. In Americas Launcher open Mods and install VI:MP for your runner.");
-        else
-            ImGui::TextColored(ImVec4(0.4f, 0.9f, 0.4f, 1.f), "Found in %s",
-                               mk::detail::Narrow(vimp_dir.wstring()).c_str());
-        ImGui::InputText("VI:MP folder", cfg.vimp_path, sizeof(cfg.vimp_path));
+        if (host_state == HostState::Starting && now >= next_host_look) {
+            next_host_look = now + 1.0;
+            if (const std::string key = host.ready_key(); !key.empty()) {   // only a server players can reach goes in the list
+                hosted.key = key;
+                net.request_register(hosted);
+                net.request_refresh();
+                host_state = HostState::Running;
+                action_status = net.connected() ? "Your server is up and in the list."
+                                                : "Your server is up, but it is not in the list: mk_master is not running.";
+            }
+        }
+        if (host_state != HostState::Off) {
+            ImGui::SeparatorText("Your server");
+            if (host_state == HostState::Starting)
+                ImGui::TextWrapped("%s is starting on port %d. Its own window may ask you something: answer it there.",
+                                   host.name().c_str(), host.port());
+            else
+                ImGui::TextWrapped("%s is running on port %d. To stop it, press Ctrl+C in its own window so it saves.",
+                                   host.name().c_str(), host.port());
+        }
+
+        // ---- SixM on this PC ----------------------------------------------
+        if (now >= next_sixm_look) {                   // it may be installed while this window is open
+            sixm_dir       = mk::FindSixmDir();
+            sixm_serverdir = mk::FindSixmServerDir(cfg.server_path);
+            next_sixm_look = now + 2.0;
+        }
+        const ImVec4 good(0.4f, 0.9f, 0.4f, 1.f), missing(0.9f, 0.6f, 0.3f, 1.f);
+        ImGui::SeparatorText("SixM (GTA VI multiplayer)");
+        ImGui::TextColored(sixm_dir.empty() ? missing : good, "%s",
+                           sixm_dir.empty() ? "SixM: not installed. Get it from sixm.win/download"
+                                            : ("SixM: " + mk::detail::Narrow(sixm_dir.wstring())).c_str());
+        ImGui::TextColored(sixm_serverdir.empty() ? missing : good, "%s",
+                           sixm_serverdir.empty() ? "SixM server: not found. Only needed to host: sixm.win/developers/downloads"
+                                                  : ("SixM server: " + mk::detail::Narrow(sixm_serverdir.wstring())).c_str());
+        ImGui::InputText("Server folder", cfg.server_path, sizeof(cfg.server_path));
         ImGui::SameLine();
-        if (ImGui::Button("Save path")) { cfg.save(); next_vimp_look = 0.0; }
-        ImGui::TextDisabled("Leave empty to find it automatically.");
+        if (ImGui::Button("Save path")) { cfg.save(); next_sixm_look = 0.0; }
+        ImGui::TextDisabled("Where you extracted the SixM server. Leave empty for C:\\SixM.");
 
         // ---- Create Server (modal popup) ----------------------------------
         ShowCreateServerModal(&show_create);           // must be called every frame
 
         MK_ServerConfig created;
         if (MK_ConsumeCreatedServer(created)) {         // true the frame after Start
-            mk::VimpServerSettings v;
-            v.name            = created.name;
-            v.port            = created.port;
-            v.max_players     = created.maxPlayers;
-            v.password        = created.password;
-            v.open_to_network = created.openToNetwork;
             std::string err;
-            if (host.start(vimp_dir, v, err)) {         // only a server that runs goes in the list
-                hosting = true;
-                action_status = "Your server \"" + created.name + "\" is running. Its settings and resources are in " +
-                                mk::detail::Narrow(mk::VimpHost::Folder().wstring());
-                mk::ServerInfo s;
-                s.name        = created.name;
-                s.map         = created.map;
-                s.port        = created.port;
-                s.max_players = created.maxPlayers;
-                net.request_register(s);                // advertise it in the directory
-                net.request_refresh();                  // pull the updated list
+            if (host.start(sixm_serverdir, created.name, created.port, created.maxPlayers, err)) {
+                hosted             = {};
+                hosted.name        = host.name();
+                hosted.map         = created.map;
+                hosted.port        = created.port;
+                hosted.max_players = created.maxPlayers;
+                host_state         = HostState::Starting;
+                action_status.clear();
             } else {
                 action_status = "Create Server failed: " + err;
             }

@@ -37,12 +37,14 @@ struct ServerInfo {
     std::uint16_t port = 0;
     int players = 0;
     int max_players = 0;
+    std::string key;       // a SixM server's TLS key ("sha256/..."), which players need to join it
 
     json to_json() const {
         return json{
             {"id", id}, {"name", name}, {"map", map},
             {"ip", ip}, {"port", port},
             {"players", players}, {"max_players", max_players},
+            {"key", key},
         };
     }
 
@@ -55,6 +57,7 @@ struct ServerInfo {
         s.port        = static_cast<std::uint16_t>(j.value("port", 0));
         s.players     = j.value("players", 0);
         s.max_players = j.value("max_players", 0);
+        s.key         = j.value("key", "");
         return s;
     }
 };

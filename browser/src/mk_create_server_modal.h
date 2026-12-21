@@ -11,12 +11,10 @@
 
 struct MK_ServerConfig {
     std::string   name       = "My Server";
-    std::uint16_t port       = 7788;   // VI:MP's usual port
+    std::uint16_t port       = 30122;  // SixM's usual port
     int           maxPlayers = 32;
     std::string   map        = "island";
-    std::string   password;              // plaintext on disk; see note in the .cpp
     std::string   region     = "EU";
-    bool          openToNetwork = false; // false: only this PC can join
 
     nlohmann::json         toJson() const;
     static MK_ServerConfig fromJson(const nlohmann::json& j);

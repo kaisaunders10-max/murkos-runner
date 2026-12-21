@@ -11,6 +11,7 @@
 
 #include "protocol.hpp"
 #include "net.hpp"
+#include "sixm_text.hpp"
 
 #include <chrono>
 #include <iostream>
@@ -81,6 +82,7 @@ int main(int argc, char** argv) {
                     si.port        = static_cast<std::uint16_t>(msg.value("port", 0));
                     si.max_players = msg.value("max_players", 0);
                     si.players     = 0;
+                    si.key         = mk::FindSixmKey(msg.value("key", ""));   // only a real key, nothing else
                     servers[si.id] = Record{si, steady_clock::now()};
 
                     json ack{{"type", "register_ack"}, {"server_id", si.id}, {"port", si.port}};

@@ -107,7 +107,7 @@ public:
 
     // false on timeout / no data; otherwise fills data + from.
     bool recv_from(std::string& data, Endpoint& from) {
-        char buf[2048];
+        char buf[65536];   // a whole server list in one datagram
         socklen_t len = sizeof(from.addr);
         int n = recvfrom(sock_, buf, sizeof(buf), 0,
                          reinterpret_cast<sockaddr*>(&from.addr), &len);

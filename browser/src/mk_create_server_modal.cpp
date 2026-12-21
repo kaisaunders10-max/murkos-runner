@@ -18,21 +18,17 @@ json MK_ServerConfig::toJson() const {
         {"port",        port},
         {"max_players", maxPlayers},
         {"map",         map},
-        {"password",    password},   // NOTE: plaintext on disk (see saveConfig note)
         {"region",      region},
-        {"open_to_network", openToNetwork},
     };
 }
 
 MK_ServerConfig MK_ServerConfig::fromJson(const json& j) {
     MK_ServerConfig c;
     c.name       = j.value("name", std::string("My Server"));
-    c.port       = static_cast<std::uint16_t>(j.value("port", 7788));
+    c.port       = static_cast<std::uint16_t>(j.value("port", 30122));
     c.maxPlayers = j.value("max_players", 32);
     c.map        = j.value("map", std::string("island"));
-    c.password   = j.value("password", std::string());
     c.region     = j.value("region", std::string("EU"));
-    c.openToNetwork = j.value("open_to_network", false);
     return c;
 }
 
@@ -50,12 +46,10 @@ const char* kRegions[] = { "EU", "NA-East", "NA-West", "Asia", "OCE", "SA" };
 
 struct ModalState {
     char  name[64]     = "My Server";
-    int   port         = 7788;
+    int   port         = 30122;
     int   maxPlayers   = 32;
     char  map[64]      = "island";
-    char  password[64] = "";
     int   regionIdx    = 0;
-    bool  openToNetwork = false;
 
     bool            ready = false;    // Start pressed -> result available once
     MK_ServerConfig result;
@@ -86,8 +80,6 @@ void loadConfigIntoFields() {
         g_s.port       = c.port;
         g_s.maxPlayers = c.maxPlayers;
         std::snprintf(g_s.map,      sizeof g_s.map,      "%s", c.map.c_str());
-        std::snprintf(g_s.password, sizeof g_s.password, "%s", c.password.c_str());
-        g_s.openToNetwork = c.openToNetwork;
         g_s.regionIdx = 0;
         for (int i = 0; i < IM_ARRAYSIZE(kRegions); ++i)
             if (c.region == kRegions[i]) { g_s.regionIdx = i; break; }
@@ -122,13 +114,10 @@ void ShowCreateServerModal(bool* p_open) {
 
         ImGui::InputInt("Max players", &g_s.maxPlayers);
         if (g_s.maxPlayers < 1)    g_s.maxPlayers = 1;
-        if (g_s.maxPlayers > 255)  g_s.maxPlayers = 255;    // VI:MP's limit
+        if (g_s.maxPlayers > 64)   g_s.maxPlayers = 64;     // SixM's limit
 
         ImGui::InputText("Map", g_s.map, sizeof g_s.map);
-        ImGui::InputText("Password", g_s.password, sizeof g_s.password,
-                         ImGuiInputTextFlags_Password);
         ImGui::Combo("Region", &g_s.regionIdx, kRegions, IM_ARRAYSIZE(kRegions));
-        ImGui::Checkbox("Let other people join (opens this port on your network)", &g_s.openToNetwork);
 
         ImGui::Separator();
 
@@ -141,9 +130,7 @@ void ShowCreateServerModal(bool* p_open) {
                 cfg.port       = static_cast<std::uint16_t>(g_s.port);
                 cfg.maxPlayers = g_s.maxPlayers;
                 cfg.map        = g_s.map;
-                cfg.password   = g_s.password;
                 cfg.region     = kRegions[g_s.regionIdx];
-                cfg.openToNetwork = g_s.openToNetwork;
 
                 if (saveConfig(cfg, g_s.saveError)) {
                     g_s.result = cfg;

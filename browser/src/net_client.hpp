@@ -129,7 +129,8 @@ private:
             case CmdType::Register:
                 send(json{{"type", "register"}, {"session", session_},
                           {"name", c.server.name}, {"map", c.server.map},
-                          {"port", c.server.port}, {"max_players", c.server.max_players}});
+                          {"port", c.server.port}, {"max_players", c.server.max_players},
+                          {"key", c.server.key}});
                 break;
             case CmdType::Connect:
                 send(json{{"type", "connect"}, {"session", session_},
